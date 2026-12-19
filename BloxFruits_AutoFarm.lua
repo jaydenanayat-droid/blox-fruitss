@@ -279,114 +279,112 @@ end
 ----------------------------------------------------------------------
 -- Main Farm Loop
 ----------------------------------------------------------------------
-local farmConnection = nil
+local farmThread = nil
 
 local function startFarmLoop()
-    if farmConnection then return end
+    if State.AutoFarm then return end
 
     State.AutoFarm = true
     State.Status = "Starting..."
 
-    farmConnection = RunService.Heartbeat:Connect(function()
-        if not State.AutoFarm then return end
-
-        local level = getPlayerLevel()
-        local humanoid = getHumanoid()
-        if not humanoid or humanoid.Health <= 0 then
-            State.Status = "Dead — waiting for respawn..."
-            return
-        end
-
-        -- Step 1: Check if we need a new quest
-        if State.AutoQuest then
-            local quest = State.CurrentQuest
-
-            -- Pick quest for our level
-            if not quest then
-                -- Try the game's built-in best-quest finder first
-                local bestNPC = tryGetBestQuestNPC()
-                if bestNPC and type(bestNPC) == "string" then
-                    -- Game told us the best NPC name
-                    -- Check if we have config for it
-                    for _, q in ipairs(QuestConfig) do
-                        if q.QuestGiver == bestNPC then
-                            quest = q
-                            break
-                        end
-                    end
-                end
-
-                -- Fallback to our level-based config
-                if not quest then
-                    quest = getQuestForLevel(level)
-                end
-
-                if not quest then
-                    State.Status = "No quest config for Level " .. level .. " — add entries to QuestConfig!"
+    farmThread = task.spawn(function()
+        while State.AutoFarm do
+            local ok, err = pcall(function()
+                local level = getPlayerLevel()
+                local humanoid = getHumanoid()
+                if not humanoid or humanoid.Health <= 0 then
+                    State.Status = "Dead — waiting for respawn..."
                     return
                 end
 
-                State.CurrentQuest = quest
-                State.Status = "Going to quest giver: " .. quest.QuestGiver
+                -- Step 1: Check if we need a new quest
+                if State.AutoQuest then
+                    local quest = State.CurrentQuest
 
-                -- Teleport to quest giver
-                teleportTo(quest.QuestGiverPos)
-                task.wait(1)
+                    -- Pick quest for our level
+                    if not quest then
+                        local bestNPC = tryGetBestQuestNPC()
+                        if bestNPC and type(bestNPC) == "string" then
+                            for _, q in ipairs(QuestConfig) do
+                                if q.QuestGiver == bestNPC then
+                                    quest = q
+                                    break
+                                end
+                            end
+                        end
 
-                -- Accept quest
-                acceptQuest(quest.QuestGiver)
-                task.wait(0.5)
+                        if not quest then
+                            quest = getQuestForLevel(level)
+                        end
 
-                State.Status = "Quest accepted — farming " .. quest.MobName
-            end
+                        if not quest then
+                            State.Status = "No quest config for Level " .. level .. " — add entries to QuestConfig!"
+                            return
+                        end
 
-            -- Check if quest completed (level changed = quest done usually)
-            -- Also re-check if the quest's level range still fits
-            if quest and level > quest.MaxLevel then
-                State.CurrentQuest = nil
-                State.Status = "Leveled past quest range — getting new quest..."
-                return
-            end
-        end
+                        State.CurrentQuest = quest
+                        State.Status = "Going to quest giver: " .. quest.QuestGiver
 
-        -- Step 2: Find and attack mobs
-        local mobName = State.CurrentQuest and State.CurrentQuest.MobName or "Bandit"
-        local mob, dist = findNearestMob(mobName)
+                        teleportTo(quest.QuestGiverPos)
+                        task.wait(1)
 
-        if mob then
-            State.TargetMob = mob.Name
-            if dist > 15 then
-                -- Too far, teleport closer to mob area
-                local mobHRP = mob:FindFirstChild("HumanoidRootPart")
-                    or mob.PrimaryPart
-                    or mob:FindFirstChildWhichIsA("BasePart")
-                if mobHRP then
-                    State.Status = "Approaching " .. mob.Name
-                    teleportTo(mobHRP.Position)
+                        acceptQuest(quest.QuestGiver)
+                        task.wait(0.5)
+
+                        State.Status = "Quest accepted — farming " .. quest.MobName
+                    end
+
+                    if quest and level > quest.MaxLevel then
+                        State.CurrentQuest = nil
+                        State.Status = "Leveled past quest range — getting new quest..."
+                        return
+                    end
                 end
-            else
-                State.Status = "Attacking " .. mob.Name
-                attackMob(mob)
+
+                -- Step 2: Find and attack mobs
+                local mobName = State.CurrentQuest and State.CurrentQuest.MobName or "Bandit"
+                local mob, dist = findNearestMob(mobName)
+
+                if mob then
+                    State.TargetMob = mob.Name
+                    if dist > 15 then
+                        local mobHRP = mob:FindFirstChild("HumanoidRootPart")
+                            or mob.PrimaryPart
+                            or mob:FindFirstChildWhichIsA("BasePart")
+                        if mobHRP then
+                            State.Status = "Approaching " .. mob.Name
+                            teleportTo(mobHRP.Position)
+                        end
+                    else
+                        State.Status = "Attacking " .. mob.Name
+                        attackMob(mob)
+                    end
+                else
+                    if State.CurrentQuest then
+                        State.Status = "No " .. State.CurrentQuest.MobName .. " found — teleporting to area..."
+                        teleportTo(State.CurrentQuest.MobCenter)
+                    else
+                        State.Status = "No mobs found"
+                    end
+                end
+            end)
+
+            if not ok then
+                State.Status = "Error: " .. tostring(err)
             end
-        else
-            -- No mobs found — teleport to mob area
-            if State.CurrentQuest then
-                State.Status = "No " .. State.CurrentQuest.MobName .. " found — teleporting to area..."
-                teleportTo(State.CurrentQuest.MobCenter)
-            else
-                State.Status = "No mobs found"
-            end
+
+            -- Throttle: 0.3s between cycles so the UI stays responsive
+            task.wait(0.3)
         end
+
+        State.Status = "Stopped"
     end)
 end
 
 local function stopFarmLoop()
     State.AutoFarm = false
     State.Status = "Stopped"
-    if farmConnection then
-        farmConnection:Disconnect()
-        farmConnection = nil
-    end
+    farmThread = nil
 end
 
 ----------------------------------------------------------------------
@@ -734,6 +732,7 @@ local function addToggle(page, labelText, default, callback)
     toggleBtn.Text = ""
     toggleBtn.Size = UDim2.new(1, 0, 1, 0)
     toggleBtn.BackgroundTransparency = 1
+    toggleBtn.ZIndex = 2
     toggleBtn.Parent = container
 
     toggleBtn.MouseButton1Click:Connect(function()
